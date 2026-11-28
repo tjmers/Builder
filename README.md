@@ -20,6 +20,23 @@ The sockets are specifically implemented via os-specific sockets because they wi
 
 The shared request framing lives in `src/tcp_listener.rs`, and each platform supplies its own socket calls: `src/tcp_listener/linux.rs` uses libc and epoll, and `src/tcp_listener/windows.rs` uses Winsock through windows-sys, with a completion port and `AcceptEx`.
 
+## Serving files
+
+`add_files` serves each file in a list for `GET` (and `HEAD`) at `/` + its path, relative to the working directory. The Content-Type comes from the file's extension:
+
+```rust
+// GET /static/style.css, GET /static/app.js, GET /static/logo.png
+server.add_files(["static/style.css", "static/app.js", "static/logo.png"]);
+```
+
+Files added this way are read once and kept in memory, then sent with no copy. For large files, `add_files_with(paths, false)` reads each file from disk on every request instead, so it isn't kept in memory and edits show up without a restart. `add_file(uri, path, cache)` serves one file at a uri of your choice:
+
+```rust
+server.add_file("/", "static/index.html", true);
+```
+
+Each call returns `false` and logs the reason if a file can't be served: its extension isn't a supported text or image type, a cached file can't be read, or its route is already taken. A file that isn't cached is only read when it's requested, so if it's missing then, the request gets a 404. The `Accept` header isn't checked, which is how Apache and nginx handle static files. Every file response sends `X-Content-Type-Options: nosniff`, so browsers use the declared type and don't guess one.
+
 ## Database
 
 The `sqlite` feature adds `builder::database`, a small SQL-first layer over SQLite (bundled through rusqlite, so there is nothing to install). It is off by default.
