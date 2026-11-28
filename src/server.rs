@@ -4,27 +4,84 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::http_request::{to_text, HttpRequest, Method, ParseError};
-use crate::http_response::{HttpResponse, HttpResponseBuilder, Status, VERSIONS_SUPPORTED};
+use crate::http_response::{HttpResponse, HttpResponseBuilder, Reply, Status, VERSIONS_SUPPORTED};
+use crate::image::{Image, ImageType};
 use crate::ip_address::IpAddress;
 use crate::tcp_listener::TcpListener;
+use crate::text::{TextFile, TextType};
 
 // The response may borrow from the state, so a handler can return a response cached there without copying it
 pub type RequestHandler<S> = for <'r, 'a, 's> fn(&'r HttpRequest<'a>, &'s S) -> HttpResponse<'s>;
 
+// A file served by Server::add_file
+enum StaticFile {
+    // Built once when it was added, and sent from memory without copying
+    Cached(HttpResponse<'static>),
+    // Read from disk and built on every request, so large files do not stay in memory
+    OnDisk(PathBuf),
+}
+
+// What answers one method on one path
+enum Route<S> {
+    Handler(RequestHandler<S>),
+    File(StaticFile),
+}
+
 struct UriLookupTable<S> {
-    handlers: [Option<RequestHandler<S>>; Method::COUNT],
+    handlers: [Option<Route<S>>; Method::COUNT],
     next: HashMap<String, UriLookupTable<S>>,
 }
 
 impl<S> Default for UriLookupTable<S> {
     fn default() -> Self {
         Self {
-            handlers: [None; Method::COUNT],
+            handlers: std::array::from_fn(|_| None),
             next: HashMap::new(),
         }
     }
+}
+
+// Whether a file's extension is one that can be served, checked without reading the file
+fn is_servable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| TextType::try_from(ext).is_ok() || ImageType::try_from(ext).is_ok())
+}
+
+// Reads a file and builds the 200 response for it, with the Content-Type from its extension
+// The Accept header is not checked, as Apache and nginx don't for static files (RFC 9110 12.5.1 allows it)
+fn load_file_response(path: &Path) -> io::Result<HttpResponse<'static>> {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let mut response: HttpResponseBuilder = if TextType::try_from(ext).is_ok() {
+        Reply::new(Status::Ok, TextFile::load(path)?).into()
+    } else {
+        Reply::new(Status::Ok, Image::load(path)?).into()
+    };
+    // Browsers must use the Content-Type sent, not guess one from the bytes,
+    // so a mislabeled file can never be run as HTML or script
+    response.headers_mut().insert("X-Content-Type-Options".to_owned(), "nosniff".to_owned());
+    Ok(response.build())
+}
+
+// The uri a file is served at by add_files: "/" + its path, with forward slashes
+// "src/style.css" and "./src/style.css" both become "/src/style.css"
+fn file_uri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let mut rest = path.as_str();
+    loop {
+        if let Some(after) = rest.strip_prefix("./") {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('/') {
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    format!("/{rest}")
 }
 
 // The segments of a path between its slashes, one per level of the lookup table
@@ -45,7 +102,7 @@ fn segments(path: &str) -> impl Iterator<Item = &str> {
 }
 
 // Comma separated names of the methods with handlers, for the Allow header
-fn allowed_methods<S>(handlers: &[Option<RequestHandler<S>>; Method::COUNT]) -> String {
+fn allowed_methods<S>(handlers: &[Option<Route<S>>; Method::COUNT]) -> String {
     let has = |method: Method| handlers[method as usize].is_some();
     Method::ALL
         .into_iter()
@@ -76,6 +133,50 @@ impl<S> Server<S> {
         uri: &str,
         callback: RequestHandler<S>
     ) -> bool {
+        self.insert(method, uri, Route::Handler(callback))
+    }
+
+    // Serves the file at path for GET (and HEAD) requests to uri, with the Content-Type from its extension
+    // cache = true reads the file now and keeps it in memory; false reads it again on every request,
+    // so large files do not use memory and edits show up without a restart
+    // Fails if the extension can't be served, or if a cached file can't be read
+    pub fn add_file(&mut self, uri: &str, path: impl AsRef<Path>, cache: bool) -> bool {
+        let path = path.as_ref();
+        if !is_servable(path) {
+            log_error!("Cannot serve {}: unsupported file type", path.display());
+            return false;
+        }
+        let file = if cache {
+            match load_file_response(path) {
+                Ok(response) => StaticFile::Cached(response),
+                Err(e) => {
+                    log_error!("Cannot serve {}: {}", path.display(), e);
+                    return false;
+                }
+            }
+        } else {
+            StaticFile::OnDisk(path.to_owned())
+        };
+        self.insert(Method::Get, uri, Route::File(file))
+    }
+
+    // Serves each file at "/" + its path ("src/style.css" is GET /src/style.css), cached in memory
+    // Every file is added even if one fails, and the result is false if any failed
+    pub fn add_files<P: AsRef<Path>>(&mut self, paths: impl IntoIterator<Item = P>) -> bool {
+        self.add_files_with(paths, true)
+    }
+
+    // add_files, choosing whether the files are cached in memory or read on every request (see add_file)
+    pub fn add_files_with<P: AsRef<Path>>(&mut self, paths: impl IntoIterator<Item = P>, cache: bool) -> bool {
+        let mut all_added = true;
+        for path in paths {
+            let path = path.as_ref();
+            all_added &= self.add_file(&file_uri(path), path, cache);
+        }
+        all_added
+    }
+
+    fn insert(&mut self, method: Method, uri: &str, route: Route<S>) -> bool {
         if uri.is_empty() {
             log_error!("Cannot add an endpoint with an empty uri");
             return false;
@@ -93,7 +194,7 @@ impl<S> Server<S> {
             return false;
         }
 
-        *handler = Some(callback);
+        *handler = Some(route);
 
         true
     }
@@ -134,7 +235,8 @@ impl<S> Server<S> {
         // Make sure that the method is actually implemented
         // RFC 9110 9.3.2: HEAD falls back to the GET handler, without the content
         let handler = path_state.handlers[method as usize]
-            .or_else(|| path_state.handlers[Method::Get as usize].filter(|_| method == Method::Head));
+            .as_ref()
+            .or_else(|| path_state.handlers[Method::Get as usize].as_ref().filter(|_| method == Method::Head));
         let Some(handler) = handler else {
             log_error!("405 Method Not Allowed: {:?} {}", method, path);
             // RFC 9110 15.5.6: a 405 must list the methods that are allowed
@@ -144,7 +246,21 @@ impl<S> Server<S> {
         };
 
         // Dispatch
-        let mut response = handler(request, &self.state);
+        let mut response = match handler {
+            Route::Handler(callback) => callback(request, &self.state),
+            Route::File(StaticFile::Cached(response)) => response.borrowed(),
+            Route::File(StaticFile::OnDisk(file)) => match load_file_response(file) {
+                Ok(response) => response,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    log_error!("404 Not Found: {} is missing for {:?} {}", file.display(), method, path);
+                    HttpResponseBuilder::new(Status::NotFound).build()
+                }
+                Err(e) => {
+                    log_error!("500 Internal Server Error: failed to read {}: {}", file.display(), e);
+                    HttpResponseBuilder::new(Status::InternalServerError).build()
+                }
+            },
+        };
         if method == Method::Head {
             // The head already has the Content-Length the GET would have sent
             response.strip_body();
