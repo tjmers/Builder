@@ -186,24 +186,43 @@ fn file_on_a_taken_route_is_rejected() {
 #[test]
 fn add_files_serves_each_file_at_its_path() {
     // add_files uses the paths as given, so they are relative to the working directory
-    let dir = PathBuf::from("target").join(format!("builder_add_files_{}", std::process::id()));
+    // The directory is written with "/" (not built with PathBuf::join), so the same string works
+    // as a file path on every OS and as part of the uri a client requests
+    let dir = format!("target/builder_add_files_{}", std::process::id());
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("sub")).unwrap();
-    fs::write(dir.join("a.css"), "a").unwrap();
-    fs::write(dir.join("sub").join("b.js"), "b").unwrap();
+    fs::create_dir_all(format!("{dir}/sub")).unwrap();
+    fs::write(format!("{dir}/a.css"), "a").unwrap();
+    fs::write(format!("{dir}/sub/b.js"), "b").unwrap();
 
-    let a = format!("{}/a.css", dir.display());
-    let b = format!("./{}/sub/b.js", dir.display());
+    let a = format!("{dir}/a.css");
+    let b = format!("./{dir}/sub/b.js");
     let mut s = Server::new(());
     assert!(s.add_files([&a, &b]));
     assert_eq!(get(&s, &format!("/{a}")).body(), b"a");
-    assert_eq!(get(&s, &format!("/{}/sub/b.js", dir.display())).body(), b"b");
+    assert_eq!(get(&s, &format!("/{dir}/sub/b.js")).body(), b"b");
 
     // One bad file doesn't stop the others, but the result says something failed
-    let c = format!("{}/c.css", dir.display());
+    let c = format!("{dir}/c.css");
     fs::write(&c, "c").unwrap();
-    assert!(!s.add_files_with([format!("{}/missing.exe", dir.display()), c.clone()], false));
+    assert!(!s.add_files_with([format!("{dir}/missing.exe"), c.clone()], false));
     assert_eq!(get(&s, &format!("/{c}")).body(), b"c");
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn add_files_turns_backslashes_into_slashes() {
+    // A Windows path with backslashes is still served at a uri with forward slashes
+    let dir = format!("target/builder_add_files_backslash_{}", std::process::id());
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(format!("{dir}/sub")).unwrap();
+    fs::write(format!("{dir}/sub/a.css"), "a").unwrap();
+
+    let windows_path = format!("{dir}/sub/a.css").replace('/', "\\");
+    let mut s = Server::new(());
+    assert!(s.add_files([format!(".\\{windows_path}")]));
+    assert_eq!(get(&s, &format!("/{dir}/sub/a.css")).body(), b"a");
 
     fs::remove_dir_all(&dir).unwrap();
 }
